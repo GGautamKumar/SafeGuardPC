@@ -1,0 +1,18 @@
+# Secrets and local data
+config.json
+config.json.tmp
+logs/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Build output
+build/
+dist/
+*.spec
+Output/
+
+.vscode/

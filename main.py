@@ -1,0 +1,229 @@
+"""SafeGuardPC: tray icon, parent authentication and background loop.
+
+Threading rule: Tkinter runs ONLY on the main thread. Other threads (tray,
+and later monitors) put events into a queue that the main thread reads.
+"""
+import ctypes
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox
+
+import pystray
+from PIL import Image, ImageDraw
+
+from modules.core import Config, ConfigError, ICON_PATH, setup_logger
+
+APP_NAME = "SafeGuardPC"
+MIN_PASSWORD_LENGTH = 6
+MAX_ATTEMPTS = 5
+LOCKOUT_SECONDS = 60
+
+log = setup_logger()
+
+
+def already_running() -> bool:
+    """Allow only one instance (Windows named mutex)."""
+    if sys.platform != "win32":
+        return False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # The handle stays open until the process exits, which is what we want.
+    kernel32.CreateMutexW(None, False, "Global\\SafeGuardPC_Mutex")
+    return ctypes.get_last_error() in (5, 183)  # access denied / already exists
+
+
+class PasswordDialog(tk.Toplevel):
+    """Modal, always-on-top password box. result is None if cancelled."""
+
+    def __init__(self, root, prompt: str, confirm: bool = False):
+        super().__init__(root)
+        self.result = None
+        self.confirm = confirm
+        self.title(APP_NAME)
+        self.resizable(False, False)
+        self.attributes("-topmost", True)
+
+        frame = tk.Frame(self, padx=24, pady=18)
+        frame.pack()
+        tk.Label(frame, text=prompt, wraplength=280).pack(pady=(0, 8))
+        self.entry = tk.Entry(frame, show="*", width=30)
+        self.entry.pack()
+        self.entry2 = None
+        if confirm:
+            tk.Label(frame, text="Confirm password").pack(pady=(8, 0))
+            self.entry2 = tk.Entry(frame, show="*", width=30)
+            self.entry2.pack()
+        self.error = tk.Label(frame, fg="red", wraplength=280)
+        self.error.pack(pady=4)
+        tk.Button(frame, text="OK", width=10, command=self._ok).pack(side="left", padx=20)
+        tk.Button(frame, text="Cancel", width=10, command=self.destroy).pack(side="right", padx=20)
+
+        self.bind("<Return>", lambda _e: self._ok())
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.update_idletasks()
+        x = (self.winfo_screenwidth() - self.winfo_reqwidth()) // 2
+        y = (self.winfo_screenheight() - self.winfo_reqheight()) // 3
+        self.geometry(f"+{x}+{y}")
+        try:
+            self.wait_visibility()
+            self.grab_set()
+        except tk.TclError:
+            log.warning("Could not grab focus for password dialog")
+        self.lift()
+        self.focus_force()
+        self.entry.focus_set()
+
+    def _ok(self):
+        password = self.entry.get()
+        if self.confirm:
+            if len(password) < MIN_PASSWORD_LENGTH:
+                self.error.config(text=f"Use at least {MIN_PASSWORD_LENGTH} characters.")
+                return
+            if password != self.entry2.get():
+                self.error.config(text="Passwords do not match.")
+                return
+        self.result = password
+        self.destroy()
+
+
+class SafeGuardApp:
+    def __init__(self, root: tk.Tk, config: Config):
+        self.root = root
+        self.config = config
+        self.events: "queue.Queue[str]" = queue.Queue()
+        self.stop_event = threading.Event()
+        self.dialog_open = False
+        self.failed_attempts = 0
+        self.locked_until = 0.0
+        self.icon = None
+
+    # ---- authentication -------------------------------------------------
+    def first_time_setup(self) -> bool:
+        if self.config.has_password():
+            return True
+        dialog = PasswordDialog(self.root, "Create a Parent Master Password", confirm=True)
+        self.root.wait_window(dialog)
+        if dialog.result is None:
+            log.warning("First-time setup cancelled")
+            return False
+        self.config.set_password(dialog.result)
+        log.info("Parent password created")
+        return True
+
+    def authenticate(self, action: str) -> bool:
+        remaining = int(self.locked_until - time.monotonic())
+        if remaining > 0:
+            messagebox.showwarning(APP_NAME, f"Too many wrong attempts. Wait {remaining}s.")
+            return False
+        dialog = PasswordDialog(self.root, f"Parent password required to {action}")
+        self.root.wait_window(dialog)
+        if dialog.result is None:
+            return False
+        if self.config.verify_password(dialog.result):
+            self.failed_attempts = 0
+            return True
+        self.failed_attempts += 1
+        log.warning("FAILED PASSWORD (%s), attempt %d", action, self.failed_attempts)
+        if self.failed_attempts >= MAX_ATTEMPTS:
+            self.failed_attempts = 0
+            self.locked_until = time.monotonic() + LOCKOUT_SECONDS
+            log.warning("Password entry locked for %ds", LOCKOUT_SECONDS)
+        messagebox.showerror(APP_NAME, "Wrong password.")
+        return False
+
+    # ---- tray (runs on its own thread) ----------------------------------
+    def _image(self) -> Image.Image:
+        enabled = self.config.get("protection_enabled")
+        try:
+            image = Image.open(ICON_PATH).convert("RGBA")
+        except OSError:
+            image = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+            ImageDraw.Draw(image).polygon(
+                [(32, 2), (60, 12), (54, 46), (32, 62), (10, 46), (4, 12)],
+                fill=(30, 130, 76, 255))
+        return image if enabled else image.convert("LA").convert("RGBA")  # grey = OFF
+
+    def _title(self) -> str:
+        state = "ON" if self.config.get("protection_enabled") else "OFF"
+        return f"{APP_NAME} - Protection {state}"
+
+    def start_tray(self):
+        menu = pystray.Menu(
+            pystray.MenuItem(lambda _i: self._title(), None, enabled=False),
+            pystray.MenuItem(
+                lambda _i: "Turn Protection OFF" if self.config.get("protection_enabled")
+                else "Turn Protection ON",
+                lambda _icon, _item: self.events.put("toggle")),
+            pystray.MenuItem("Exit", lambda _icon, _item: self.events.put("exit")),
+        )
+        self.icon = pystray.Icon(APP_NAME, self._image(), self._title(), menu)
+        threading.Thread(target=self.icon.run, daemon=True, name="tray").start()
+
+    # ---- main-thread event loop -----------------------------------------
+    def process_events(self):
+        self.root.after(200, self.process_events)  # reschedule first
+        if self.dialog_open:
+            return
+        try:
+            event = self.events.get_nowait()
+        except queue.Empty:
+            return
+        self.dialog_open = True
+        try:
+            if event == "toggle":
+                self.toggle_protection()
+            elif event == "exit":
+                self.exit_app()
+        except Exception:
+            log.exception("Error while handling '%s'", event)
+            messagebox.showerror(APP_NAME, "Something went wrong. See activity.log.")
+        finally:
+            self.dialog_open = False
+
+    def toggle_protection(self):
+        enabled = self.config.get("protection_enabled")
+        if not self.authenticate(f"turn protection {'OFF' if enabled else 'ON'}"):
+            return
+        self.config.set(protection_enabled=not enabled)
+        log.info("Protection turned %s", "OFF" if enabled else "ON")
+        self.icon.icon = self._image()
+        self.icon.title = self._title()
+        self.icon.update_menu()
+
+    def exit_app(self):
+        if not self.authenticate("exit"):
+            return
+        log.info("Application exited by parent")
+        self.stop_event.set()  # later phases' threads watch this
+        self.icon.stop()
+        self.root.quit()
+
+
+def main():
+    root = tk.Tk()
+    root.withdraw()  # no main window; tray only
+    try:
+        if already_running():
+            messagebox.showinfo(APP_NAME, "SafeGuardPC is already running (check the tray).")
+            return
+        app = SafeGuardApp(root, Config())
+        if not app.first_time_setup():
+            return
+        app.start_tray()
+        log.info("Application started")
+        app.process_events()
+        root.mainloop()
+    except ConfigError as exc:
+        log.error("%s", exc)
+        messagebox.showerror(APP_NAME, f"{exc}\n\nAn administrator must repair or delete it.")
+    except Exception as exc:
+        log.exception("Fatal error")
+        messagebox.showerror(APP_NAME, f"Fatal error: {exc}")
+    finally:
+        root.destroy()
+
+
+if __name__ == "__main__":
+    main()
