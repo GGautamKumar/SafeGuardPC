@@ -14,6 +14,8 @@ from tkinter import messagebox
 import pystray
 from PIL import Image, ImageDraw
 
+from modules.blocker import (DEFAULT_STUDY_SITES, Blocker, is_admin,
+                             normalize_domain, parse_time)
 from modules.core import Config, ConfigError, ICON_PATH, setup_logger
 
 APP_NAME = "SafeGuardPC"
@@ -88,6 +90,30 @@ class PasswordDialog(tk.Toplevel):
         self.destroy()
 
 
+class InputDialog(tk.Toplevel):
+    """Always-on-top single line text box. result is None if cancelled."""
+
+    def __init__(self, root, prompt: str, initial: str = ""):
+        super().__init__(root)
+        self.result = None
+        self.title(APP_NAME)
+        self.attributes("-topmost", True)
+        tk.Label(self, text=prompt, wraplength=320, justify="left").pack(padx=20, pady=(16, 8))
+        self.entry = tk.Entry(self, width=40)
+        self.entry.insert(0, initial)
+        self.entry.pack(padx=20)
+        tk.Button(self, text="OK", width=10, command=self._ok).pack(pady=12)
+        self.bind("<Return>", lambda _e: self._ok())
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.lift()
+        self.focus_force()
+        self.entry.focus_set()
+
+    def _ok(self):
+        self.result = self.entry.get().strip()
+        self.destroy()
+
+
 class SafeGuardApp:
     def __init__(self, root: tk.Tk, config: Config):
         self.root = root
@@ -98,6 +124,7 @@ class SafeGuardApp:
         self.failed_attempts = 0
         self.locked_until = 0.0
         self.icon = None
+        self.blocker = Blocker(config)
 
     # ---- authentication -------------------------------------------------
     def first_time_setup(self) -> bool:
@@ -156,6 +183,12 @@ class SafeGuardApp:
                 lambda _i: "Turn Protection OFF" if self.config.get("protection_enabled")
                 else "Turn Protection ON",
                 lambda _icon, _item: self.events.put("toggle")),
+            pystray.MenuItem("Block a website...",
+                             lambda _icon, _item: self.events.put("block")),
+            pystray.MenuItem("Unblock a website...",
+                             lambda _icon, _item: self.events.put("unblock")),
+            pystray.MenuItem("Study schedule...",
+                             lambda _icon, _item: self.events.put("study")),
             pystray.MenuItem("Exit", lambda _icon, _item: self.events.put("exit")),
         )
         self.icon = pystray.Icon(APP_NAME, self._image(), self._title(), menu)
@@ -174,6 +207,10 @@ class SafeGuardApp:
         try:
             if event == "toggle":
                 self.toggle_protection()
+            elif event in ("block", "unblock"):
+                self.edit_sites(event)
+            elif event == "study":
+                self.edit_schedule()
             elif event == "exit":
                 self.exit_app()
         except Exception:
@@ -191,12 +228,68 @@ class SafeGuardApp:
         self.icon.icon = self._image()
         self.icon.title = self._title()
         self.icon.update_menu()
+        self.apply_blocks()
+
+    # ---- website blocker ------------------------------------------------
+    def ask(self, prompt: str, initial: str = ""):
+        dialog = InputDialog(self.root, prompt, initial)
+        self.root.wait_window(dialog)
+        return dialog.result
+
+    def apply_blocks(self):
+        if not self.blocker.sync():
+            messagebox.showerror(
+                APP_NAME, "Could not update the hosts file. Run as Administrator "
+                "and check that antivirus is not protecting the file.")
+
+    def edit_sites(self, action: str):
+        if not self.authenticate(f"{action} a website"):
+            return
+        sites = self.config.get("blocked_sites") or []
+        current = ", ".join(sites) or "none"
+        text = self.ask(f"Website to {action} (e.g. example.com)\n\nBlocked now: {current}")
+        if not text:
+            return
+        domain = normalize_domain(text)
+        if not domain or (action == "unblock" and domain not in sites):
+            messagebox.showerror(APP_NAME, "Invalid or unknown website.")
+            return
+        updated = set(sites) | {domain} if action == "block" else set(sites) - {domain}
+        self.config.set(blocked_sites=sorted(updated))
+        log.info("Website %sed: %s", action, domain)
+        self.apply_blocks()
+
+    def edit_schedule(self):
+        if not self.authenticate("change the study schedule"):
+            return
+        schedule = self.config.get("study_schedule") or {}
+        initial = (f"{schedule.get('start', '17:00')}-{schedule.get('end', '20:00')}"
+                   if schedule.get("enabled") else "off")
+        text = self.ask("Daily study hours in 24h format (17:00-20:00), or 'off'", initial)
+        if not text:
+            return
+        if text.lower() == "off":
+            schedule["enabled"] = False
+        else:
+            try:
+                start, end = (parse_time(t).strftime("%H:%M") for t in text.split("-"))
+                if start == end:
+                    raise ValueError("start equals end")
+            except ValueError:
+                messagebox.showerror(APP_NAME, "Use the format 17:00-20:00")
+                return
+            schedule.update(enabled=True, start=start, end=end,
+                            sites=schedule.get("sites") or list(DEFAULT_STUDY_SITES))
+        self.config.set(study_schedule=schedule)
+        log.info("Study schedule set to %s", text)
+        self.apply_blocks()
 
     def exit_app(self):
         if not self.authenticate("exit"):
             return
         log.info("Application exited by parent")
         self.stop_event.set()  # later phases' threads watch this
+        self.blocker.clear()
         self.icon.stop()
         self.root.quit()
 
@@ -212,6 +305,11 @@ def main():
         if not app.first_time_setup():
             return
         app.start_tray()
+        if not is_admin():
+            log.warning("Not running as Administrator: website blocking will fail")
+            messagebox.showwarning(APP_NAME, "Run as Administrator to block websites.")
+        threading.Thread(target=app.blocker.run, args=(app.stop_event,),
+                         daemon=True, name="blocker").start()
         log.info("Application started")
         app.process_events()
         root.mainloop()
