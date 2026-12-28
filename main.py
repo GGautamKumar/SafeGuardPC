@@ -18,6 +18,7 @@ from modules.blocker import (DEFAULT_STUDY_SITES, Blocker, is_admin,
                              normalize_domain, parse_time)
 from modules.core import Config, ConfigError, ICON_PATH, setup_logger
 from modules.payment_guard import PaymentGuard
+from modules.scam_shield import ScamShield
 
 APP_NAME = "SafeGuardPC"
 MIN_PASSWORD_LENGTH = 6
@@ -127,6 +128,7 @@ class SafeGuardApp:
         self.icon = None
         self.blocker = Blocker(config)
         self.payment_guard = PaymentGuard(config, self.events)
+        self.scam_shield = ScamShield(config, self.events)
 
     # ---- authentication -------------------------------------------------
     def first_time_setup(self) -> bool:
@@ -220,6 +222,8 @@ class SafeGuardApp:
                 self.edit_schedule()
             elif event == "payment":
                 self.payment_guard.handle(self.root, self.check_password)
+            elif event == "scam":
+                self.scam_shield.handle(self.authenticate)
             elif event == "exit":
                 self.exit_app()
         except Exception:
@@ -321,6 +325,8 @@ def main():
                          daemon=True, name="blocker").start()
         threading.Thread(target=app.payment_guard.run, args=(app.stop_event,),
                          daemon=True, name="payment").start()
+        threading.Thread(target=app.scam_shield.run, args=(app.stop_event,),
+                         daemon=True, name="scam").start()
         log.info("Application started")
         app.process_events()
         root.mainloop()
