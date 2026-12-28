@@ -2,6 +2,13 @@
 import logging
 import queue
 import threading
+import re
+import subprocess
+import sys
+import time
+from difflib import SequenceMatcher
+
+import psutil
 from pathlib import Path
 
 from watchdog.events import FileSystemEventHandler
@@ -101,3 +108,150 @@ class ScamShield(FileSystemEventHandler):
         self.allowed[target] = held.stat().st_mtime_ns
         held.rename(target)
         log.info("Parent allowed file: %s", target.name)
+
+
+REMOTE_APPS = {"anydesk.exe", "teamviewer.exe", "ultraviewer_desktop.exe"}
+BROWSER_APPS = ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe"]
+REMOTE_ALLOW_SECONDS = 1800
+TRUSTED = {"sbi.co.in", "onlinesbi.sbi", "hdfcbank.com", "icicibank.com", "axisbank.com",
+           "paytm.com", "phonepe.com", "amazon.in", "amazon.com", "flipkart.com"}
+BRANDS = ["onlinesbi", "hdfcbank", "icicibank", "axisbank", "paytm", "phonepe",
+          "amazon", "flipkart"]
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def is_lookalike(text: str) -> bool:
+    """True if a copied web link imitates a well-known Indian site."""
+    match = re.match(r"^(?:https?://|www\.)([^/\s?#:]+)\S*$", text.strip(), re.IGNORECASE)
+    if not match:
+        return False
+    host = match.group(1).lower()
+    host = host[4:] if host.startswith("www.") else host
+    if any(host == d or host.endswith("." + d) for d in TRUSTED):
+        return False
+    plain = host.replace("0", "o").replace("1", "l").replace("rn", "m").replace("-", "")
+    return any(brand in plain or SequenceMatcher(None, brand, plain.split(".")[0]).ratio() > 0.85
+               for brand in BRANDS)
+
+
+def startup_entries() -> set:
+    import winreg
+    found = set()
+    places = [(winreg.HKEY_CURRENT_USER, RUN_KEY), (winreg.HKEY_LOCAL_MACHINE, RUN_KEY),
+              (winreg.HKEY_LOCAL_MACHINE,
+               r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run")]
+    for hive, path in places:
+        try:
+            with winreg.OpenKey(hive, path) as key:
+                for index in range(winreg.QueryInfoKey(key)[1]):
+                    found.add(winreg.EnumValue(key, index)[0])
+        except OSError:
+            continue
+    return found
+
+
+class ScamGuard:
+    """Remote-access lock, panic hotkey, clipboard warnings and startup watch."""
+
+    def __init__(self, config, events):
+        self.config = config
+        self.events = events
+        self.allowed_until = 0.0
+        self.asking = False
+        self.last_clip = None
+
+    def panic(self) -> None:
+        """Ctrl+Shift+X: close browsers and remote-access apps at once."""
+        for name in BROWSER_APPS + sorted(REMOTE_APPS):
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/IM", name], capture_output=True,
+                               timeout=10,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except (OSError, subprocess.SubprocessError) as exc:
+                log.error("Panic: cannot close %s: %s", name, exc)
+        self.allowed_until = 0.0
+        log.warning("Panic hotkey used")
+        self.events.put("notice:panic:")
+
+    def check_remote(self) -> None:
+        if time.monotonic() < self.allowed_until:
+            return
+        closed = None
+        for proc in psutil.process_iter(["name"]):
+            name = (proc.info["name"] or "").lower()
+            if name in REMOTE_APPS:
+                try:
+                    proc.kill()
+                    closed = name
+                except psutil.Error as exc:
+                    log.error("Cannot close %s: %s", name, exc)
+        if closed and not self.asking:
+            self.asking = True
+            log.warning("Remote access app closed: %s", closed)
+            self.events.put(f"remote:{closed}")
+
+    def handle_remote(self, name: str, authenticate) -> None:
+        """Main thread only."""
+        try:
+            if authenticate(f"allow {name} for 30 minutes (never for unknown callers)"):
+                self.allowed_until = time.monotonic() + REMOTE_ALLOW_SECONDS
+                log.info("Remote access allowed by parent: %s", name)
+        finally:
+            self.asking = False
+
+    def check_clipboard(self, text: str) -> None:
+        """Warn about OTPs and fake links. Clipboard text is never saved or logged."""
+        if text == self.last_clip:
+            return
+        first, self.last_clip = self.last_clip is None, text
+        if first:
+            return
+        if re.fullmatch(r"\s*\d{6}\s*", text):
+            self.events.put("notice:otp:")
+        elif is_lookalike(text):
+            log.warning("Suspicious link copied")
+            self.events.put("notice:fake_link:")
+
+    def check_startup(self) -> None:
+        current = startup_entries()
+        known = self.config.get("startup_baseline")
+        if known is not None:
+            for name in current - set(known):
+                log.warning("New startup program: %s", name)
+                self.events.put(f"notice:startup:{name}")
+        if known is None or set(known) != current:
+            self.config.set(startup_baseline=sorted(current))
+
+    def run(self, stop_event) -> None:
+        if sys.platform != "win32":
+            return
+        hotkey = None
+        try:
+            import keyboard
+            hotkey = keyboard.add_hotkey("ctrl+shift+x", self.panic)
+        except Exception:
+            log.exception("Panic hotkey not available")
+        try:
+            import pyperclip
+        except ImportError:
+            pyperclip = None
+            log.error("pyperclip missing: clipboard guard is off")
+        ticks = 0
+        while not stop_event.is_set():
+            if self.config.get("protection_enabled"):
+                tasks = [self.check_remote]
+                if pyperclip:
+                    tasks.append(lambda: self.check_clipboard(pyperclip.paste()))
+                if ticks % 30 == 0:
+                    tasks.append(self.check_startup)
+                for task in tasks:
+                    try:
+                        task()
+                    except Exception:
+                        log.exception("Scam guard task failed")
+            else:
+                self.last_clip = None
+            ticks += 1
+            stop_event.wait(1)
+        if hotkey:
+            keyboard.remove_hotkey(hotkey)

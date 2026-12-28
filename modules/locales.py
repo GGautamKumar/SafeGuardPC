@@ -34,6 +34,18 @@ TEXT["hi"].update({
     "pay_wrong": "गलत पासवर्ड, या बहुत ज़्यादा कोशिशें। बाद में दोबारा करें।",
 })
 
+TEXT["en"].update({
+    "panic": "You are safe. Browsers are closed. Do not pay or share anything. Call your family or 1930. Do not restore old tabs.",
+    "otp": "Is this an OTP? Never share it with anyone.",
+    "fake_link": "Warning: the copied link looks fake. Do not open it.",
+    "startup": "A new program will start with Windows: {name}",
+})
+TEXT["hi"].update({
+    "panic": "आप सुरक्षित हैं। ब्राउज़र बंद कर दिए गए हैं। कोई पेमेंट न करें और कुछ न बताएं। घर वालों को या 1930 पर फ़ोन करें। पुराने टैब दोबारा न खोलें।",
+    "otp": "क्या यह OTP है? इसे किसी को न बताएं।",
+    "fake_link": "सावधान: कॉपी किया गया लिंक नकली लगता है। इसे न खोलें।",
+    "startup": "Windows के साथ एक नया प्रोग्राम चलेगा: {name}",
+})
 
 def t(key: str, lang: str = "hi", **values) -> str:
     return TEXT.get(lang, TEXT["en"]).get(key, key).format(**values)

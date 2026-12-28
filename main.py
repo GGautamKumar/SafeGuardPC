@@ -18,7 +18,7 @@ from modules.blocker import (DEFAULT_STUDY_SITES, Blocker, is_admin,
                              normalize_domain, parse_time)
 from modules.core import Config, ConfigError, ICON_PATH, setup_logger
 from modules.payment_guard import PaymentGuard
-from modules.scam_shield import ScamShield
+from modules.scam_shield import ScamGuard, ScamShield
 from modules import tamper_guard
 from modules.ui import Dashboard
 from modules.locales import t
@@ -133,6 +133,7 @@ class SafeGuardApp:
         self.payment_guard = PaymentGuard(config, self.events)
         self.scam_shield = ScamShield(config, self.events)
         self.dashboard = None
+        self.scam_guard = ScamGuard(config, self.events)
 
     # ---- authentication -------------------------------------------------
     def first_time_setup(self) -> bool:
@@ -240,6 +241,8 @@ class SafeGuardApp:
                 self.config.set(language=new)
             elif event.startswith("notice:"):
                 self.show_notice(*event.split(":", 2)[1:])
+            elif event.startswith("remote:"):
+                self.scam_guard.handle_remote(event.split(":", 1)[1], self.authenticate)
             elif event == "exit":
                 self.exit_app()
         except Exception:
@@ -361,6 +364,8 @@ def main():
                          daemon=True, name="scam").start()
         threading.Thread(target=tamper_guard.run, args=(app.config, app.stop_event),
                          daemon=True, name="tamper").start()
+        threading.Thread(target=app.scam_guard.run, args=(app.stop_event,),
+                         daemon=True, name="scamguard").start()
         log.info("Application started")
         app.process_events()
         root.mainloop()
