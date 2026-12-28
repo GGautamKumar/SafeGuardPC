@@ -8,13 +8,15 @@ import tkinter as tk
 
 import psutil
 
+from modules.locales import t
+
 if sys.platform == "win32":
     import win32api
     import win32con
     import win32gui
     import win32process
 
-KEYWORDS = ["checkout", "payment", "razorpay", "paytm", "upi", "netbanking", "card"]
+KEYWORDS = ["checkout", "payment", "razorpay", "paytm", "upi", "netbanking", "card", "भुगतान"]
 BROWSERS = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe"}
 SCAN_SECONDS = 1
 COOLING_SECONDS = 10
@@ -72,11 +74,12 @@ class PaymentGuard:
             if not self.config.get("protection_enabled"):
                 return
             log.warning("Payment page detected (keyword: %s)", keyword)
-            overlay = LockOverlay(root, check_password)
+            overlay = LockOverlay(root, check_password,
+                                  self.config.get("language") or "hi")
             root.wait_window(overlay)
             if overlay.approved:
                 self.allowed[hwnd] = time.monotonic() + ALLOW_SECONDS
-                log.info("Payment unlocked by parent")
+                log.info("Payment unlocked by parent (keyword: %s)", keyword)
             else:
                 log.info("Payment cancelled, browser minimized")
                 win32gui.ShowWindow(hwnd, win32con.SW_MINIMIZE)
@@ -87,9 +90,10 @@ class PaymentGuard:
 class LockOverlay(tk.Toplevel):
     """Covers all monitors. Password box unlocks after the countdown."""
 
-    def __init__(self, root, check_password):
+    def __init__(self, root, check_password, lang="hi"):
         super().__init__(root)
         self.approved = False
+        self.lang = lang
         self.check_password = check_password
         self.remaining = COOLING_SECONDS
 
@@ -103,30 +107,30 @@ class LockOverlay(tk.Toplevel):
 
         box = tk.Frame(self, bg="white", padx=40, pady=30)
         box.place(x=metric(0) // 2 - x, y=metric(1) // 2 - y, anchor="center")
-        tk.Label(box, text="Payment page detected", bg="white",
-                 font=("Segoe UI", 18, "bold")).pack()
-        tk.Label(box, bg="white", wraplength=360,
-                 text="Stop and think. Is someone on a call or message asking you to pay? "
-                      "Never share an OTP or PIN.").pack(pady=10)
+        tk.Label(box, text=t("pay_title", lang), bg="white",
+                 font=("Nirmala UI", 18, "bold")).pack()
+        tk.Label(box, bg="white", wraplength=360, font=("Nirmala UI", 11),
+                 text=t("pay_warning", lang)).pack(pady=10)
         self.status = tk.Label(box, bg="white", fg="#b91c1c")
         self.status.pack()
         self.entry = tk.Entry(box, show="*", width=30, state="disabled")
         self.entry.pack(pady=8)
-        self.button = tk.Button(box, text="Unlock", width=24, state="disabled",
-                                command=self._unlock)
+        self.button = tk.Button(box, text=t("pay_unlock", lang), width=24,
+                                state="disabled", command=self._unlock)
         self.button.pack()
-        tk.Button(box, text="Cancel payment", width=24, command=self.destroy).pack(pady=(8, 0))
+        tk.Button(box, text=t("pay_cancel", lang), width=24,
+                  command=self.destroy).pack(pady=(8, 0))
         self.bind("<Return>", lambda _e: self._unlock())
         self._countdown()
         self._stay_on_top()
 
     def _countdown(self):
         if self.remaining > 0:
-            self.status.config(text=f"Please wait {self.remaining} seconds")
+            self.status.config(text=t("pay_wait", self.lang, seconds=self.remaining))
             self.remaining -= 1
             self.after(1000, self._countdown)
             return
-        self.status.config(text="Enter parent password")
+        self.status.config(text=t("pay_enter", self.lang))
         self.entry.config(state="normal")
         self.button.config(state="normal")
         self.focus_force()
@@ -139,10 +143,10 @@ class LockOverlay(tk.Toplevel):
     def _unlock(self):
         if self.remaining > 0 or str(self.button["state"]) == "disabled":
             return
-        ok, message = self.check_password(self.entry.get(), "unlock payment")
+        ok, _message = self.check_password(self.entry.get(), "unlock payment")
         if ok:
             self.approved = True
             self.destroy()
         else:
             self.entry.delete(0, "end")
-            self.status.config(text=message)
+            self.status.config(text=t("pay_wrong", self.lang))
