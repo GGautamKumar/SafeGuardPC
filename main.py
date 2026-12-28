@@ -21,6 +21,7 @@ from modules.payment_guard import PaymentGuard
 from modules.scam_shield import ScamShield
 from modules import tamper_guard
 from modules.ui import Dashboard
+from modules.locales import t
 
 APP_NAME = "SafeGuardPC"
 MIN_PASSWORD_LENGTH = 6
@@ -128,7 +129,7 @@ class SafeGuardApp:
         self.failed_attempts = 0
         self.locked_until = 0.0
         self.icon = None
-        self.blocker = Blocker(config)
+        self.blocker = Blocker(config, events=self.events)
         self.payment_guard = PaymentGuard(config, self.events)
         self.scam_shield = ScamShield(config, self.events)
         self.dashboard = None
@@ -204,6 +205,8 @@ class SafeGuardApp:
                              lambda _icon, _item: self.events.put("unblock")),
             pystray.MenuItem("Study schedule...",
                              lambda _icon, _item: self.events.put("study")),
+            pystray.MenuItem("Language / भाषा",
+                             lambda _icon, _item: self.events.put("language")),
             pystray.MenuItem("Exit", lambda _icon, _item: self.events.put("exit")),
         )
         self.icon = pystray.Icon(APP_NAME, self._image(), self._title(), menu)
@@ -232,6 +235,11 @@ class SafeGuardApp:
                 self.scam_shield.handle(self.authenticate)
             elif event == "dashboard":
                 self.open_dashboard()
+            elif event == "language":
+                new = "en" if (self.config.get("language") or "hi") == "hi" else "hi"
+                self.config.set(language=new)
+            elif event.startswith("notice:"):
+                self.show_notice(*event.split(":", 2)[1:])
             elif event == "exit":
                 self.exit_app()
         except Exception:
@@ -311,6 +319,15 @@ class SafeGuardApp:
         if self.dashboard and self.dashboard.winfo_exists():
             self.dashboard.destroy()  # reopen with fresh data
         self.dashboard = Dashboard(self)
+
+    def show_notice(self, key: str, name: str):
+        """Small popup that closes itself, so it never blocks other alerts."""
+        box = tk.Toplevel(self.root)
+        box.title(APP_NAME)
+        box.attributes("-topmost", True)
+        tk.Label(box, text=t(key, self.config.get("language") or "hi", name=name),
+                 wraplength=340, font=("Nirmala UI", 12), padx=24, pady=24).pack()
+        box.after(20000, box.destroy)
 
     def exit_app(self):
         if not self.authenticate("exit"):
