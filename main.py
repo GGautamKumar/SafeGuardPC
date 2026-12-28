@@ -19,6 +19,8 @@ from modules.blocker import (DEFAULT_STUDY_SITES, Blocker, is_admin,
 from modules.core import Config, ConfigError, ICON_PATH, setup_logger
 from modules.payment_guard import PaymentGuard
 from modules.scam_shield import ScamShield
+from modules import tamper_guard
+from modules.ui import Dashboard
 
 APP_NAME = "SafeGuardPC"
 MIN_PASSWORD_LENGTH = 6
@@ -129,6 +131,7 @@ class SafeGuardApp:
         self.blocker = Blocker(config)
         self.payment_guard = PaymentGuard(config, self.events)
         self.scam_shield = ScamShield(config, self.events)
+        self.dashboard = None
 
     # ---- authentication -------------------------------------------------
     def first_time_setup(self) -> bool:
@@ -192,6 +195,9 @@ class SafeGuardApp:
                 lambda _i: "Turn Protection OFF" if self.config.get("protection_enabled")
                 else "Turn Protection ON",
                 lambda _icon, _item: self.events.put("toggle")),
+            pystray.MenuItem("Open Dashboard",
+                lambda _icon, _item: self.events.put("dashboard"),
+                default=True),
             pystray.MenuItem("Block a website...",
                              lambda _icon, _item: self.events.put("block")),
             pystray.MenuItem("Unblock a website...",
@@ -224,6 +230,8 @@ class SafeGuardApp:
                 self.payment_guard.handle(self.root, self.check_password)
             elif event == "scam":
                 self.scam_shield.handle(self.authenticate)
+            elif event == "dashboard":
+                self.open_dashboard()
             elif event == "exit":
                 self.exit_app()
         except Exception:
@@ -297,6 +305,13 @@ class SafeGuardApp:
         log.info("Study schedule set to %s", text)
         self.apply_blocks()
 
+    def open_dashboard(self):
+        if not self.authenticate("open the dashboard"):
+            return
+        if self.dashboard and self.dashboard.winfo_exists():
+            self.dashboard.destroy()  # reopen with fresh data
+        self.dashboard = Dashboard(self)
+
     def exit_app(self):
         if not self.authenticate("exit"):
             return
@@ -327,6 +342,8 @@ def main():
                          daemon=True, name="payment").start()
         threading.Thread(target=app.scam_shield.run, args=(app.stop_event,),
                          daemon=True, name="scam").start()
+        threading.Thread(target=tamper_guard.run, args=(app.config, app.stop_event),
+                         daemon=True, name="tamper").start()
         log.info("Application started")
         app.process_events()
         root.mainloop()
