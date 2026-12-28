@@ -17,6 +17,7 @@ from PIL import Image, ImageDraw
 from modules.blocker import (DEFAULT_STUDY_SITES, Blocker, is_admin,
                              normalize_domain, parse_time)
 from modules.core import Config, ConfigError, ICON_PATH, setup_logger
+from modules.payment_guard import PaymentGuard
 
 APP_NAME = "SafeGuardPC"
 MIN_PASSWORD_LENGTH = 6
@@ -125,6 +126,7 @@ class SafeGuardApp:
         self.locked_until = 0.0
         self.icon = None
         self.blocker = Blocker(config)
+        self.payment_guard = PaymentGuard(config, self.events)
 
     # ---- authentication -------------------------------------------------
     def first_time_setup(self) -> bool:
@@ -139,26 +141,31 @@ class SafeGuardApp:
         log.info("Parent password created")
         return True
 
-    def authenticate(self, action: str) -> bool:
+    def check_password(self, password: str, action: str):
+        """Return (ok, error message). Shared by dialogs and payment lock."""
         remaining = int(self.locked_until - time.monotonic())
         if remaining > 0:
-            messagebox.showwarning(APP_NAME, f"Too many wrong attempts. Wait {remaining}s.")
-            return False
-        dialog = PasswordDialog(self.root, f"Parent password required to {action}")
-        self.root.wait_window(dialog)
-        if dialog.result is None:
-            return False
-        if self.config.verify_password(dialog.result):
+            return False, f"Too many wrong attempts. Wait {remaining}s."
+        if self.config.verify_password(password):
             self.failed_attempts = 0
-            return True
+            return True, ""
         self.failed_attempts += 1
         log.warning("FAILED PASSWORD (%s), attempt %d", action, self.failed_attempts)
         if self.failed_attempts >= MAX_ATTEMPTS:
             self.failed_attempts = 0
             self.locked_until = time.monotonic() + LOCKOUT_SECONDS
             log.warning("Password entry locked for %ds", LOCKOUT_SECONDS)
-        messagebox.showerror(APP_NAME, "Wrong password.")
-        return False
+        return False, "Wrong password."
+
+    def authenticate(self, action: str) -> bool:
+        dialog = PasswordDialog(self.root, f"Parent password required to {action}")
+        self.root.wait_window(dialog)
+        if dialog.result is None:
+            return False
+        ok, message = self.check_password(dialog.result, action)
+        if not ok:
+            messagebox.showerror(APP_NAME, message)
+        return ok
 
     # ---- tray (runs on its own thread) ----------------------------------
     def _image(self) -> Image.Image:
@@ -211,6 +218,8 @@ class SafeGuardApp:
                 self.edit_sites(event)
             elif event == "study":
                 self.edit_schedule()
+            elif event == "payment":
+                self.payment_guard.handle(self.root, self.check_password)
             elif event == "exit":
                 self.exit_app()
         except Exception:
@@ -310,6 +319,8 @@ def main():
             messagebox.showwarning(APP_NAME, "Run as Administrator to block websites.")
         threading.Thread(target=app.blocker.run, args=(app.stop_event,),
                          daemon=True, name="blocker").start()
+        threading.Thread(target=app.payment_guard.run, args=(app.stop_event,),
+                         daemon=True, name="payment").start()
         log.info("Application started")
         app.process_events()
         root.mainloop()
