@@ -357,5 +357,27 @@ def main():
         root.destroy()
 
 
+def verify_uninstall() -> int:
+    """Exit code 0 lets the uninstaller continue."""
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        app = SafeGuardApp(root, Config())
+        if not app.config.has_password() or app.authenticate("uninstall SafeGuardPC"):
+            log.info("Uninstall approved")
+            return 0
+        return 1
+    except Exception:
+        log.exception("Uninstall check failed")
+        return 1
+    finally:
+        root.destroy()
+
+
 if __name__ == "__main__":
-    main()
+    if "--verify" in sys.argv:
+        sys.exit(verify_uninstall())
+    elif "--cleanup" in sys.argv:
+        Blocker(Config()).clear()
+    else:
+        main()
