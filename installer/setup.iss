@@ -1,7 +1,7 @@
 [Setup]
 AppId={{8F3C2A71-5B9E-4D0A-9C1E-7A2B6D4E9F10}
 AppName=SafeGuardPC
-AppVersion=1.0.0
+AppVersion=2.0.0
 DefaultDirName={autopf}\SafeGuardPC
 DisableDirPage=yes
 PrivilegesRequired=admin
