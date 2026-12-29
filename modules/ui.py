@@ -50,7 +50,7 @@ class Dashboard(tk.Toplevel):
 
     def _toggle(self):
         on = not self.config_store.get("protection_enabled")
-        self.config_store.set(protection_enabled=on)
+        self.config_store.set(protection_enabled=on, pause_until=0)
         log.info("Protection turned %s (dashboard)", "ON" if on else "OFF")
         self.app.icon.icon = self.app._image()
         self.app.icon.title = self.app._title()

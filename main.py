@@ -14,14 +14,14 @@ from tkinter import messagebox
 import pystray
 from PIL import Image, ImageDraw
 
+from modules import tamper_guard
 from modules.blocker import (DEFAULT_STUDY_SITES, Blocker, is_admin,
                              normalize_domain, parse_time)
 from modules.core import Config, ConfigError, ICON_PATH, setup_logger
+from modules.locales import t
 from modules.payment_guard import PaymentGuard
 from modules.scam_shield import ScamGuard, ScamShield
-from modules import tamper_guard
 from modules.ui import Dashboard
-from modules.locales import t
 
 APP_NAME = "SafeGuardPC"
 MIN_PASSWORD_LENGTH = 6
@@ -129,10 +129,10 @@ class SafeGuardApp:
         self.failed_attempts = 0
         self.locked_until = 0.0
         self.icon = None
+        self.dashboard = None
         self.blocker = Blocker(config, events=self.events)
         self.payment_guard = PaymentGuard(config, self.events)
         self.scam_shield = ScamShield(config, self.events)
-        self.dashboard = None
         self.scam_guard = ScamGuard(config, self.events)
 
     # ---- authentication -------------------------------------------------
@@ -158,6 +158,8 @@ class SafeGuardApp:
             return True, ""
         self.failed_attempts += 1
         log.warning("FAILED PASSWORD (%s), attempt %d", action, self.failed_attempts)
+        if self.failed_attempts == 3 and self.config.get("screenshot_alerts"):
+            tamper_guard.take_screenshot()
         if self.failed_attempts >= MAX_ATTEMPTS:
             self.failed_attempts = 0
             self.locked_until = time.monotonic() + LOCKOUT_SECONDS
@@ -191,31 +193,34 @@ class SafeGuardApp:
         return f"{APP_NAME} - Protection {state}"
 
     def start_tray(self):
+        def item(text, event, **options):
+            return pystray.MenuItem(
+                text, lambda _icon, _item: self.events.put(event), **options)
+
         menu = pystray.Menu(
             pystray.MenuItem(lambda _i: self._title(), None, enabled=False),
-            pystray.MenuItem(
-                lambda _i: "Turn Protection OFF" if self.config.get("protection_enabled")
-                else "Turn Protection ON",
-                lambda _icon, _item: self.events.put("toggle")),
-            pystray.MenuItem("Open Dashboard",
-                lambda _icon, _item: self.events.put("dashboard"),
-                default=True),
-            pystray.MenuItem("Block a website...",
-                             lambda _icon, _item: self.events.put("block")),
-            pystray.MenuItem("Unblock a website...",
-                             lambda _icon, _item: self.events.put("unblock")),
-            pystray.MenuItem("Study schedule...",
-                             lambda _icon, _item: self.events.put("study")),
-            pystray.MenuItem("Language / भाषा",
-                             lambda _icon, _item: self.events.put("language")),
-            pystray.MenuItem("Exit", lambda _icon, _item: self.events.put("exit")),
+            item(lambda _i: "Turn Protection OFF" if self.config.get("protection_enabled")
+                 else "Turn Protection ON", "toggle"),
+            item("Open Dashboard", "dashboard", default=True),
+            item("Block a website...", "block"),
+            item("Unblock a website...", "unblock"),
+            item("Study schedule...", "study"),
+            item("Language / भाषा", "language"),
+            item("Pause for 15 minutes", "pause"),
+            item("Exit", "exit"),
         )
         self.icon = pystray.Icon(APP_NAME, self._image(), self._title(), menu)
         threading.Thread(target=self.icon.run, daemon=True, name="tray").start()
 
+    def refresh_tray(self):
+        self.icon.icon = self._image()
+        self.icon.title = self._title()
+        self.icon.update_menu()
+
     # ---- main-thread event loop -----------------------------------------
     def process_events(self):
         self.root.after(200, self.process_events)  # reschedule first
+        self.check_pause()
         if self.dialog_open:
             return
         try:
@@ -243,6 +248,8 @@ class SafeGuardApp:
                 self.show_notice(*event.split(":", 2)[1:])
             elif event.startswith("remote:"):
                 self.scam_guard.handle_remote(event.split(":", 1)[1], self.authenticate)
+            elif event == "pause":
+                self.pause_protection()
             elif event == "exit":
                 self.exit_app()
         except Exception:
@@ -251,16 +258,32 @@ class SafeGuardApp:
         finally:
             self.dialog_open = False
 
+    # ---- protection on / off / pause ------------------------------------
     def toggle_protection(self):
         enabled = self.config.get("protection_enabled")
         if not self.authenticate(f"turn protection {'OFF' if enabled else 'ON'}"):
             return
-        self.config.set(protection_enabled=not enabled)
+        self.config.set(protection_enabled=not enabled, pause_until=0)
         log.info("Protection turned %s", "OFF" if enabled else "ON")
-        self.icon.icon = self._image()
-        self.icon.title = self._title()
-        self.icon.update_menu()
+        self.refresh_tray()
         self.apply_blocks()
+
+    def pause_protection(self):
+        if not self.config.get("protection_enabled"):
+            return
+        if not self.authenticate("pause protection for 15 minutes"):
+            return
+        self.config.set(protection_enabled=False, pause_until=time.time() + 900)
+        log.info("Protection paused for 15 minutes")
+        self.refresh_tray()
+        self.apply_blocks()
+
+    def check_pause(self):
+        until = self.config.get("pause_until") or 0
+        if until and time.time() >= until:
+            self.config.set(protection_enabled=True, pause_until=0)
+            log.info("Pause ended, protection ON")
+            self.refresh_tray()
 
     # ---- website blocker ------------------------------------------------
     def ask(self, prompt: str, initial: str = ""):
@@ -304,7 +327,7 @@ class SafeGuardApp:
             schedule["enabled"] = False
         else:
             try:
-                start, end = (parse_time(t).strftime("%H:%M") for t in text.split("-"))
+                start, end = (parse_time(part).strftime("%H:%M") for part in text.split("-"))
                 if start == end:
                     raise ValueError("start equals end")
             except ValueError:
@@ -316,6 +339,7 @@ class SafeGuardApp:
         log.info("Study schedule set to %s", text)
         self.apply_blocks()
 
+    # ---- dashboard and notices ------------------------------------------
     def open_dashboard(self):
         if not self.authenticate("open the dashboard"):
             return
@@ -336,8 +360,9 @@ class SafeGuardApp:
         if not self.authenticate("exit"):
             return
         log.info("Application exited by parent")
-        self.stop_event.set()  # later phases' threads watch this
+        self.stop_event.set()  # background threads watch this
         self.blocker.clear()
+        tamper_guard.restore(self.config)
         self.icon.stop()
         self.root.quit()
 
@@ -356,16 +381,17 @@ def main():
         if not is_admin():
             log.warning("Not running as Administrator: website blocking will fail")
             messagebox.showwarning(APP_NAME, "Run as Administrator to block websites.")
-        threading.Thread(target=app.blocker.run, args=(app.stop_event,),
-                         daemon=True, name="blocker").start()
-        threading.Thread(target=app.payment_guard.run, args=(app.stop_event,),
-                         daemon=True, name="payment").start()
-        threading.Thread(target=app.scam_shield.run, args=(app.stop_event,),
-                         daemon=True, name="scam").start()
-        threading.Thread(target=tamper_guard.run, args=(app.config, app.stop_event),
-                         daemon=True, name="tamper").start()
-        threading.Thread(target=app.scam_guard.run, args=(app.stop_event,),
-                         daemon=True, name="scamguard").start()
+
+        workers = [
+            ("blocker", app.blocker.run, (app.stop_event,)),
+            ("payment", app.payment_guard.run, (app.stop_event,)),
+            ("scam", app.scam_shield.run, (app.stop_event,)),
+            ("tamper", tamper_guard.run, (app.config, app.stop_event, app.events)),
+            ("scamguard", app.scam_guard.run, (app.stop_event,)),
+        ]
+        for name, target, args in workers:
+            threading.Thread(target=target, args=args, daemon=True, name=name).start()
+
         log.info("Application started")
         app.process_events()
         root.mainloop()
@@ -379,5 +405,29 @@ def main():
         root.destroy()
 
 
+def verify_uninstall() -> int:
+    """Exit code 0 lets the uninstaller continue."""
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        app = SafeGuardApp(root, Config())
+        if not app.config.has_password() or app.authenticate("uninstall SafeGuardPC"):
+            log.info("Uninstall approved")
+            return 0
+        return 1
+    except Exception:
+        log.exception("Uninstall check failed")
+        return 1
+    finally:
+        root.destroy()
+
+
 if __name__ == "__main__":
-    main()
+    if "--verify" in sys.argv:
+        sys.exit(verify_uninstall())
+    elif "--cleanup" in sys.argv:
+        config = Config()
+        Blocker(config).clear()
+        tamper_guard.restore(config)
+    else:
+        main()

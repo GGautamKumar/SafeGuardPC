@@ -47,5 +47,8 @@ TEXT["hi"].update({
     "startup": "Windows के साथ एक नया प्रोग्राम चलेगा: {name}",
 })
 
+TEXT["en"].update({"health": "Warning: Windows {name} is turned off."})
+TEXT["hi"].update({"health": "सावधान: Windows {name} बंद है।"})
+
 def t(key: str, lang: str = "hi", **values) -> str:
     return TEXT.get(lang, TEXT["en"]).get(key, key).format(**values)
